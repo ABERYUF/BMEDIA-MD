@@ -1,338 +1,244 @@
-// commands/fb.js (ESM)
-// Facebook downloader using Prexzy Facebook V2 API.
-// Flow intentionally mirrors the working YTV command:
-// 1) fetch small JSON metadata
-// 2) choose HD (720p) when available, otherwise SD/first MP4
-// 3) stream the actual video to ./download_temp on disk (no full video Buffer)
-// 4) send the local file with Baileys
-// 5) ffmpeg remux only if direct send fails
-// 6) remove only this command's temporary files
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { spawn } from 'node:child_process';
 
-import fs from "fs";
-import path from "path";
-import { spawn } from "child_process";
-import { Readable } from "stream";
-import ffmpegPath from "ffmpeg-static";
-
-const DOWNLOAD_TEMP_DIR = path.join(process.cwd(), "download_temp");
-const DISK_STOP_PERCENT = 95;
-const MIN_VALID_BYTES = 5000;
-const API_BASE = "https://prexzyapis.com/download/facebookv2";
-
-async function safeFetch(url, opts) {
-  if (globalThis.fetch) return fetch(url, opts);
-  const mod = await import("node-fetch");
-  return mod.default(url, opts);
+const UA = 'Mozilla/5.0';
+const hostIs = (host, domain) => host === domain || host.endsWith('.' + domain);
+const hostAllowed = (host, domains) => domains.some(d => hostIs(host, d));
+const maxBytes = () => {
+  const mb = Number(process.env.MAX_VIDEO_MB || 25);
+  return (Number.isFinite(mb) && mb > 0 ? Math.min(mb, 100) : 25) * 1024 * 1024;
+};
+const clean = x => String(x ?? '').replace(/[\r\n\t]/g, ' ').slice(0, 350).trim();
+function urlFor(raw, allowed) {
+  if (typeof raw !== 'string') throw new Error('Invalid media URL');
+  const u = new URL(raw.startsWith('//') ? 'https:' + raw : raw);
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || !hostAllowed(u.hostname, allowed)) {
+    throw new Error('Unsupported URL host');
+  }
+  return u;
 }
-
 function pickUrl(args) {
-  const s = (args || []).join(" ").trim();
-  const m = s.match(/https?:\/\/\S+/i);
-  return m ? m[0] : "";
+  return (args || []).join(' ').match(/https?:\/\/[^\s<>]+/i)?.[0] || '';
 }
-
-function cleanFileName(name) {
-  return String(name || "Facebook Video")
-    .replace(/[\\/:*?"<>|]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 80) || "Facebook Video";
-}
-
-function ensureDownloadTempDir() {
-  if (!fs.existsSync(DOWNLOAD_TEMP_DIR)) {
-    fs.mkdirSync(DOWNLOAD_TEMP_DIR, { recursive: true });
-  }
-}
-
-function getDiskUsagePercent(targetPath = DOWNLOAD_TEMP_DIR) {
-  ensureDownloadTempDir();
-  if (typeof fs.statfsSync !== "function") return 0;
-
-  const stat = fs.statfsSync(targetPath);
-  const blocks = Number(stat.blocks || 0);
-  const bfree = Number(stat.bfree || 0);
-  if (!blocks || blocks <= 0) return 0;
-
-  return ((blocks - bfree) / blocks) * 100;
-}
-
-function enforceDiskLimit() {
-  const used = getDiskUsagePercent(DOWNLOAD_TEMP_DIR);
-  if (used >= DISK_STOP_PERCENT) {
-    throw new Error(`Disk usage is too high (${used.toFixed(2)}%). Download stopped.`);
-  }
-}
-
-function cleanupOldFbTemp(maxAgeMinutes = 30) {
-  ensureDownloadTempDir();
-  const now = Date.now();
-
-  for (const name of fs.readdirSync(DOWNLOAD_TEMP_DIR)) {
-    if (!name.startsWith("bmedia_fb_")) continue;
-    const p = path.join(DOWNLOAD_TEMP_DIR, name);
+function mediaUrls(values, base) {
+  const out = [];
+  for (const v of values.flat(2)) {
+    if (typeof v !== 'string' || !v.trim()) continue;
     try {
-      const st = fs.statSync(p);
-      if (now - st.mtimeMs > maxAgeMinutes * 60 * 1000) {
-        fs.rmSync(p, { force: true, recursive: true });
-      }
+      const u = base ? new URL(v, base).href : (v.startsWith('//') ? 'https:' + v : v);
+      urlFor(u, MEDIA_HOSTS);
+      if (!out.includes(u)) out.push(u);
     } catch {}
   }
+  return out.slice(0, 8);
 }
-
-function responseBodyToNodeReadable(body) {
-  if (!body) return null;
-  if (typeof body.pipe === "function") return body;
-  if (typeof Readable.fromWeb === "function") return Readable.fromWeb(body);
-  return null;
+function requestUrl(base, source, extra = {}) {
+  const u = new URL(base);
+  u.searchParams.set('url', source);
+  for (const [key, val] of Object.entries(extra)) u.searchParams.set(key, val);
+  return u.href;
 }
-
-function safeToStr(value) {
-  return value?.toString?.() ?? String(value ?? "");
-}
-
-function uniqueJobId() {
-  return `bmedia_fb_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-}
-
-function removeFiles(paths = []) {
-  for (const p of paths) {
-    if (!p) continue;
-    try { fs.rmSync(p, { recursive: true, force: true }); } catch {}
-  }
-}
-
-function selectDownloadLink(links) {
-  if (!Array.isArray(links) || links.length === 0) return null;
-
-  const valid = links.filter((item) => {
-    const url = String(item?.url || "").trim();
-    const format = String(item?.format || "").toLowerCase();
-    return /^https?:\/\//i.test(url) && (!format || format === "mp4");
-  });
-
-  if (!valid.length) return null;
-
-  // The API response supplied by the user currently exposes 720p (HD) and 360p (SD).
-  // Prefer 720p specifically; do not blindly choose an arbitrarily huge quality.
-  return (
-    valid.find((item) => /720p|\(HD\)|\bHD\b/i.test(String(item?.quality || ""))) ||
-    valid.find((item) => /360p|\(SD\)|\bSD\b/i.test(String(item?.quality || ""))) ||
-    valid[0]
-  );
-}
-
-async function downloadToFile(url, filePath) {
-  enforceDiskLimit();
-
-  const res = await safeFetch(url, {
-    method: "GET",
-    redirect: "follow",
-    headers: {
-      "user-agent": "Mozilla/5.0",
-      accept: "video/mp4,video/*;q=0.9,*/*;q=0.8",
-    },
-  });
-
-  if (!res.ok) throw new Error(`Video fetch failed: HTTP ${res.status}`);
-
-  const contentType = (res.headers.get("content-type") || "").toLowerCase();
-  if (contentType.includes("text/html") || contentType.includes("text/plain") || contentType.includes("application/json")) {
-    throw new Error(`Download returned non-video content (${contentType || "unknown"})`);
-  }
-
-  const stream = responseBodyToNodeReadable(res.body);
-  if (!stream) throw new Error("No response body from video server");
-
-  ensureDownloadTempDir();
-  const ws = fs.createWriteStream(filePath);
-  let totalBytes = 0;
-
-  await new Promise((resolve, reject) => {
-    let settled = false;
-
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      try { stream.destroy(); } catch {}
-      try { ws.destroy(); } catch {}
-      reject(err);
-    };
-
-    stream.on("data", (chunk) => {
-      totalBytes += chunk?.length || 0;
-    });
-
-    stream.on("error", fail);
-    ws.on("error", fail);
-    ws.on("finish", () => {
-      if (settled) return;
-      settled = true;
-      resolve();
-    });
-
-    stream.pipe(ws);
-  });
-
-  if (totalBytes < MIN_VALID_BYTES) {
-    throw new Error("Downloaded video is too small / invalid");
-  }
-
-  enforceDiskLimit();
-  return { size: totalBytes, contentType };
-}
-
-function runFfmpeg(args) {
-  return new Promise((resolve, reject) => {
-    const p = spawn(ffmpegPath, args, { stdio: ["ignore", "ignore", "pipe"] });
-    let err = "";
-
-    p.stderr.on("data", (d) => {
-      err += safeToStr(d);
-      if (err.length > 12000) err = err.slice(-12000);
-    });
-
-    p.on("error", reject);
-    p.on("close", (code) => {
-      if (code === 0) resolve(true);
-      else reject(new Error(`ffmpeg failed (${code}): ${err.slice(-700)}`));
-    });
-  });
-}
-
-async function remuxToMp4(inputPath, outputPath) {
-  enforceDiskLimit();
-
-  await runFfmpeg([
-    "-y",
-    "-i", inputPath,
-    "-movflags", "+faststart",
-    "-c:v", "copy",
-    "-c:a", "aac",
-    "-b:a", "128k",
-    outputPath,
-  ]);
-
-  const st = fs.existsSync(outputPath) ? fs.statSync(outputPath) : null;
-  if (!st || st.size < MIN_VALID_BYTES) {
-    throw new Error("Output MP4 not found or invalid");
-  }
-
-  enforceDiskLimit();
-  return st.size;
-}
-
-export default {
-  name: "fb",
-  aliases: ["facebook", "fbvideo"],
-  category: "DOWNLOAD",
-  description: "Download Facebook video with Prexzy V2 using the same disk-based flow as YTV.",
-
-  async execute(ctx) {
-    const { sock, m, from, args, prefix } = ctx;
-    const targetUrl = pickUrl(args);
-
-    if (!targetUrl) {
-      return sock.sendMessage(
-        from,
-        { text: `Usage: ${prefix}fb <facebook video link>` },
-        { quoted: m }
-      );
+async function request(raw, allowed, signal, accept) {
+  let u = urlFor(raw, allowed);
+  for (let i = 0; i < 5; i++) {
+    const res = await fetch(u, { signal, redirect: 'manual', headers: { 'user-agent': UA, accept } });
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const location = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
+      if (!location) throw new Error('Redirect missing location');
+      u = urlFor(new URL(location, u).href, allowed);
+      continue;
     }
-
-    ensureDownloadTempDir();
-    cleanupOldFbTemp(30);
-    enforceDiskLimit();
-
-    const apiUrl = `${API_BASE}?url=${encodeURIComponent(targetUrl)}`;
-    const id = uniqueJobId();
-    const rawPath = path.join(DOWNLOAD_TEMP_DIR, `${id}.mp4`);
-    const outPath = path.join(DOWNLOAD_TEMP_DIR, `${id}_remux.mp4`);
-
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error('HTTP ' + res.status);
+    }
+    return res;
+  }
+  throw new Error('Too many redirects');
+}
+async function jsonRequest(raw, deadline) {
+  const signal = AbortSignal.timeout(Math.max(1, Math.min(15000, deadline - Date.now())));
+  const allowed = [new URL(raw).hostname];
+  const res = await request(raw, allowed, signal, 'application/json');
+  const chunks = []; let size = 0;
+  if (!res.body) throw new Error('Empty API response');
+  for await (const chunk of res.body) {
+    size += chunk.length;
+    if (size > 1024 * 1024) throw new Error('API response too large');
+    chunks.push(Buffer.from(chunk));
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+function diskGuard(dir) {
+  if (typeof fs.statfsSync !== 'function') return;
+  const st = fs.statfsSync(dir);
+  if (st.blocks && (st.blocks - st.bfree) / st.blocks >= .95) throw new Error('Disk usage is too high (95% or more)');
+}
+function mediaType(file) {
+  const fd = fs.openSync(file, 'r'); const b = Buffer.alloc(16);
+  try { fs.readSync(fd, b, 0, b.length, 0); } finally { fs.closeSync(fd); }
+  if (b.subarray(4, 8).toString() === 'ftyp') return 'mp4';
+  if (b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) return 'webm';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpg';
+  if (b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return 'png';
+  if (b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8,12).toString() === 'WEBP') return 'webp';
+  return '';
+}
+async function download(url, file, kind, deadline) {
+  diskGuard(path.dirname(file));
+  const limit = kind === 'image' ? Math.min(maxBytes(), 10 * 1024 * 1024) : maxBytes();
+  const signal = AbortSignal.timeout(Math.max(1, Math.min(45000, deadline - Date.now())));
+  const res = await request(url, MEDIA_HOSTS, signal, kind === 'image' ? 'image/*,*/*;q=0.5' : 'video/*,application/octet-stream;q=0.9,*/*;q=0.5');
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (/text\/|json|xml|mpegurl|dash\+xml/.test(ct) || Number(res.headers.get('content-length')) > limit || !res.body) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error('Invalid media response or file exceeds size limit');
+  }
+  let bytes = 0, lastCheck = 0;
+  await pipeline(Readable.fromWeb(res.body), new Transform({transform(chunk, enc, cb) {
+    bytes += chunk.length;
     try {
-      await sock.sendMessage(
-        from,
-        { text: "⏳ Processing Facebook video... please wait." },
-        { quoted: m }
-      );
-
-      try { await sock.sendPresenceUpdate?.("composing", from); } catch {}
-
-      // Small metadata response only. The actual video is never converted to a Buffer here.
-      const res = await safeFetch(apiUrl, {
-        method: "GET",
-        headers: { accept: "application/json" },
-      });
-
-      if (!res.ok) throw new Error(`API error: HTTP ${res.status}`);
-
-      const data = await res.json().catch(() => null);
-      if (!data || data.status !== true || Number(data.statusCode) !== 200) {
-        throw new Error(data?.message || "Invalid Prexzy API response");
-      }
-
-      const info = data.data || {};
-      const selected = selectDownloadLink(info.download_links);
-      if (!selected) {
-        throw new Error("No MP4 download link found in API response");
-      }
-
-      const videoUrl = String(selected.url).trim();
-      const quality = String(selected.quality || "").trim();
-      const title = cleanFileName(info.title || "Facebook Video");
-
-      const meta = await downloadToFile(videoUrl, rawPath);
-
-      const caption =
-        `✅ *${title}*` +
-        (quality ? `\n🎞️ Quality: ${quality}` : "") +
-        `\n\n> POWERED BY BMEDIA-MD`;
-
-      // Same first-choice send pattern as the working YTV command.
-      try {
-        const sent = await sock.sendMessage(
-          from,
-          {
-            video: { url: rawPath },
-            mimetype: meta.contentType && meta.contentType.startsWith("video/")
-              ? meta.contentType
-              : "video/mp4",
-            caption,
-          },
-          { quoted: m }
-        );
-
-        return sent;
-      } catch {
-        // Same fallback idea as YTV: remux only if the original MP4 cannot be sent.
-      }
-
-      await remuxToMp4(rawPath, outPath);
-
-      return await sock.sendMessage(
-        from,
-        {
-          video: { url: outPath },
-          mimetype: "video/mp4",
-          caption,
-        },
-        { quoted: m }
-      );
-    } catch (e) {
-      return sock.sendMessage(
-        from,
-        {
-          text:
-            `❌ Facebook download unsuccessful\n` +
-            `Reason: ${e?.message || e}\n\n` +
-            `> POWERED BY BMEDIA-MD`,
-        },
-        { quoted: m }
-      );
-    } finally {
-      try { await sock.sendPresenceUpdate?.("paused", from); } catch {}
-      removeFiles([rawPath, outPath]);
-      cleanupOldFbTemp(30);
+      if (bytes > limit) throw new Error('Media exceeds size limit');
+      if (bytes - lastCheck >= 1024 * 1024) { diskGuard(path.dirname(file)); lastCheck = bytes; }
+      cb(null, chunk);
+    } catch(e) { cb(e); }
+  }}), fs.createWriteStream(file, { flags: 'wx' }), {signal});
+  const type = mediaType(file);
+  if (bytes < (kind === 'image' ? 100 : 5000) || !(kind === 'image' ? ['jpg','png','webp'] : ['mp4','webm']).includes(type)) throw new Error('Invalid downloaded media');
+  return type;
+}
+async function remux(input, output, deadline) {
+  const ffmpeg = (await import('ffmpeg-static')).default;
+  if (!ffmpeg) throw new Error('FFmpeg unavailable');
+  diskGuard(path.dirname(output));
+  await new Promise((resolve, reject) => {
+    const signal = AbortSignal.timeout(Math.max(1, Math.min(25000, deadline - Date.now())));
+    const child = spawn(ffmpeg, ['-nostdin','-y','-i',input,'-map','0:v:0','-map','0:a:0?','-c:v','copy','-c:a','aac','-movflags','+faststart','-fs',String(Math.floor(maxBytes())),output], {stdio:'ignore',signal,killSignal:'SIGKILL'});
+    child.once('error', reject);
+    child.once('close', code => code === 0 ? resolve() : reject(new Error('FFmpeg failed')));
+  });
+  if (fs.statSync(output).size < 5000 || fs.statSync(output).size > maxBytes() || mediaType(output) !== 'mp4') throw new Error('Invalid remuxed video');
+}
+// Shared limiter across both commands, even when each module is separately loaded.
+const LOCK = Symbol.for('bmedia.social.download.v1');
+const lock = globalThis[LOCK] ||= { active: 0 };
+function acquire() { if (lock.active >= 1) return false; lock.active++; return true; }
+function release() { lock.active = Math.max(0, lock.active - 1); }
+function newJob() {
+  const root = path.join(process.cwd(), 'download_temp', 'bmedia-social');
+  fs.mkdirSync(root, {recursive: true});
+  diskGuard(root);
+  // Clean only our own abandoned jobs, never another command's temp files.
+  for (const item of fs.readdirSync(root, {withFileTypes:true})) {
+    if (!item.isDirectory() || !/^job-[0-9a-f-]+-[A-Za-z0-9]{6}$/.test(item.name)) continue;
+    const p = path.join(root,item.name);
+    try { if (Date.now() - fs.statSync(p).mtimeMs > 24*60*60*1000) fs.rmSync(p,{recursive:true,force:true}); } catch {}
+  }
+  return fs.mkdtempSync(path.join(root, 'job-' + randomUUID() + '-'));
+}
+function log(provider, error) {
+  // No signed CDN URLs, tokens, or user message data in logs.
+  const detail = clean(error?.message || error).replace(/https?:\/\/\S+/gi, '[url]');
+  console.warn(`[BMEDIA ${PLATFORM}] ${provider}: ${detail}`);
+}
+async function tryMedia(result, dir, deadline) {
+  if (result.images?.length) {
+    const files = [];
+    if (result.images.length > 20) throw new Error('Photo carousel exceeds 20 images');
+    let total = 0;
+    for (const [i, url] of result.images.entries()) {
+      const file = path.join(dir, randomUUID());
+      const type = await download(url, file, 'image', deadline);
+      total += fs.statSync(file).size;
+      if (total > maxBytes()) throw new Error('Photo carousel exceeds size limit');
+      const renamed = `${file}.${type}`; fs.renameSync(file, renamed);
+      files.push({file:renamed, type});
     }
-  },
-};
+    return {files, kind:'image', title:result.title};
+  }
+  for (const url of result.videos || []) {
+    if (Date.now() >= deadline) break;
+    const raw = path.join(dir, randomUUID());
+    try {
+      const type = await download(url, raw, 'video', deadline);
+      const file = `${raw}.${type}`; fs.renameSync(raw,file);
+      if (type === 'mp4') return {file, kind:'video', title:result.title};
+      const mp4 = `${raw}.mp4`; await remux(file,mp4,deadline);
+      return {file:mp4, kind:'video', title:result.title};
+    } catch(e) { log('media candidate',e); try { fs.rmSync(raw,{force:true}); fs.rmSync(`${raw}.webm`,{force:true}); fs.rmSync(`${raw}.mp4`,{force:true}); } catch {} }
+  }
+  throw new Error('No downloadable media candidate');
+}
+async function execute(ctx) {
+  const {sock,m,from,args,prefix='.'} = ctx;
+  const reply = text => sock.sendMessage(from,{text},{quoted:m});
+  const raw = pickUrl(args);
+  if (!raw) return reply(USAGE(prefix));
+  let source;
+  try { source = urlFor(raw.replace(/^http:/i,'https:'), INPUT_HOSTS).href; }
+  catch { return reply(USAGE(prefix)); }
+  if (!acquire()) return reply('⏳ Processing... please wait and try again.');
+  let dir;
+  try {
+    dir = newJob();
+    await reply(PROCESSING);
+    try { await sock.sendPresenceUpdate?.('composing',from); } catch {}
+    const deadline = Date.now() + 110000;
+    let media;
+    for (const [name, provider] of providers(source,args)) {
+      if (Date.now() >= deadline) break;
+      try {
+        const result = await provider(deadline);
+        media = await tryMedia(result,dir,deadline);
+        console.info(`[BMEDIA ${PLATFORM}] resolved via ${name}`);
+        break;
+      } catch(e) { log(name,e); }
+    }
+    if (!media) return reply('❌ Failed: No downloadable media found. Please try again later.');
+    const caption = CAPTION(media.title);
+    if (media.kind === 'image') {
+      for (const {file,type} of media.files) await sock.sendMessage(from,{image:{url:file},mimetype:type==='jpg'?'image/jpeg':`image/${type}`,caption},{quoted:m});
+    } else {
+      try { await sock.sendMessage(from,{video:{url:media.file},mimetype:'video/mp4',caption},{quoted:m}); }
+      catch(e) {
+        log('direct send',e);
+        const out = path.join(dir,randomUUID()+'.mp4');
+        await remux(media.file,out,deadline);
+        await sock.sendMessage(from,{video:{url:out},mimetype:'video/mp4',caption},{quoted:m});
+      }
+    }
+  } catch(e) { log('command',e); return reply('❌ Failed: Unable to download media. Please try again later.'); }
+  finally {
+    try { await sock.sendPresenceUpdate?.('paused',from); } catch {}
+    if (dir) try { fs.rmSync(dir,{recursive:true,force:true}); } catch {}
+    release();
+  }
+}
+const PLATFORM = 'FB';
+const INPUT_HOSTS = ['facebook.com','fb.watch','fb.com'];
+const MEDIA_HOSTS = ['fbcdn.net','fbsbx.com','facebook.com','cdn.fbsbx.com','backend1.tioo.eu.org'];
+const USAGE = prefix => `Usage: ${prefix}fb <facebook video link>`;
+const PROCESSING = '⏳ Processing video... please wait.';
+const CAPTION = () => '✅ *FB Video Downloaded*';
+function providers(source) {
+  return [
+    ['BTCH Facebook', async deadline => {
+      const r = await jsonRequest(requestUrl('https://backend1.tioo.eu.org/api/downloader/fbdown',source),deadline);
+      if (r.status !== true) throw new Error('Provider returned failure');
+      return {videos:mediaUrls([r.HD,r.Normal_video])};
+    }],
+    ['Jawad fallback', async deadline => {
+      const r = await jsonRequest(requestUrl('https://jawad-tech.vercel.app/downloader',source),deadline);
+      if (r.status !== true || !Array.isArray(r.result)) throw new Error('Provider returned failure');
+      const hd = r.result.filter(x=>/^(hd|720p|1080p)$/i.test(x?.quality));
+      const sd = r.result.filter(x=>/^(sd|360p|480p)$/i.test(x?.quality));
+      return {videos:mediaUrls([...hd,...sd].map(x=>x.url))};
+    }]
+  ];
+}
+export default {name:'fb',aliases:['facebook','fbvideo','fbdl'],category:'DOWNLOAD',description:'Download Facebook video.',execute};
