@@ -16,15 +16,27 @@ const STORE_FILE = path.join(__dirname, "antiDeleteStore.json");
 
 // ---------------- STORE ----------------
 
+function normalizeScope(scope) {
+
+  const s = String(scope || "").trim().toLowerCase();
+
+  if (["all", "everywhere", "every"].includes(s)) return "all";
+
+  if (["group", "groups", "gc"].includes(s)) return "groups";
+
+  if (["private", "privates", "pm", "dm-only", "private-only"].includes(s)) return "private";
+
+  return null;
+
+}
+
 function readStore() {
+
+  const fallback = { enabled: false, mode: "dm", targetJid: null, scope: "all" };
 
   try {
 
-    if (!fs.existsSync(STORE_FILE)) {
-
-      return { enabled: false, mode: "chat", targetJid: null };
-
-    }
+    if (!fs.existsSync(STORE_FILE)) return fallback;
 
     const raw = fs.readFileSync(STORE_FILE, "utf8");
 
@@ -34,15 +46,17 @@ function readStore() {
 
       enabled: Boolean(parsed.enabled),
 
-      mode: parsed.mode || "chat", // chat | dm | jid
+      mode: ["dm", "current", "jid", "chat"].includes(parsed.mode) ? parsed.mode : "dm",
 
       targetJid: parsed.targetJid || null,
+
+      scope: normalizeScope(parsed.scope) || "all",
 
     };
 
   } catch {
 
-    return { enabled: false, mode: "chat", targetJid: null };
+    return fallback;
 
   }
 
@@ -369,7 +383,23 @@ export function getCachedAntiDeleteMessage(key) {
 
 }
 
-// ---------------- DESTINATION ----------------
+// ---------------- DESTINATION / SCOPE ----------------
+
+function sourceMatchesScope(cfg, originalKey) {
+
+  const sourceJid = originalKey?.remoteJid || "";
+
+  const sourceIsGroup = isGroupJid(sourceJid);
+
+  const scope = normalizeScope(cfg?.scope) || "all";
+
+  if (scope === "groups") return sourceIsGroup;
+
+  if (scope === "private") return !sourceIsGroup && /@s\.whatsapp\.net$/i.test(sourceJid);
+
+  return true;
+
+}
 
 function getDestinationJid(sock, originalKey) {
 
@@ -377,11 +407,7 @@ function getDestinationJid(sock, originalKey) {
 
   if (!cfg.enabled) return null;
 
-  if (cfg.mode === "chat") {
-
-    return originalKey?.remoteJid || null;
-
-  }
+  if (!sourceMatchesScope(cfg, originalKey)) return null;
 
   if (cfg.mode === "dm") {
 
@@ -389,9 +415,16 @@ function getDestinationJid(sock, originalKey) {
 
   }
 
-  if (cfg.mode === "jid") {
+  if (cfg.mode === "current" || cfg.mode === "jid") {
 
     return cfg.targetJid || null;
+
+  }
+
+  // Legacy compatibility with the old build: "chat" means source/original chat.
+  if (cfg.mode === "chat") {
+
+    return originalKey?.remoteJid || null;
 
   }
 
