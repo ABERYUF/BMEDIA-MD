@@ -67,6 +67,7 @@ import { registerGroupGreetingsHandler } from "./handlers/groupGreetingsHandler.
 import { startDailyBibleScheduler } from "./control/dailyBibleHandler.js";
 import { startAutoStatusScheduler } from "./control/autoStatusScheduler.js";
 import { handleViewOnceAlienReaction } from "./control/viewOnceAlienReactionHandler.js";
+import { startRepoUpdateNotifier, stopRepoUpdateNotifier, handleRepoUpdateNoticeButton } from "./control/repoUpdateNotifier.js";
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -585,6 +586,7 @@ function ensureAutoReload() {
 
 // ----------------------------- SOCKET CLEANUP -----------------------------
 async function cleanupSocket() {
+  stopRepoUpdateNotifier();
   try {
     if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
     if (sock?.ev?.removeAllListeners) sock.ev.removeAllListeners();
@@ -789,6 +791,7 @@ const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       sessionPairGuardLogged = false;
       log("✅ Connected");
       startKeepAlive();
+      startRepoUpdateNotifier(sock);
       await notifyOwnerConnected();
       await handleStartupGroupJoin(sock);
       return;
@@ -880,6 +883,19 @@ cacheAntiDeleteMessage(m);
           const senderJid = getSenderJidFromMessage(m, sock);
 
 const text = getText(m);
+
+if (await handleRepoUpdateNoticeButton(sock, m, async () => {
+  const cmd = await importCommand("update");
+  if (!cmd) throw new Error("Update command not found");
+
+  await cmd.execute({
+    sock,
+    m,
+    from,
+    args: [],
+    prefix: getActivePrefix()
+  });
+})) continue;
 
 // _____| HELPERS CALLING |_______
 await handleAntiLink(sock, m, from, senderJid);
