@@ -126,16 +126,18 @@ function destinationLabel(store, sock) {
 function helpText(prefix = "") {
   const p = prefix || "";
   return (
-    `\n\n*Scope:*\n` +
-    `• ${p}antidelete all — receive deletes from everywhere\n` +
-    `• ${p}antidelete groups — receive deletes from groups only\n` +
-    `• ${p}antidelete private — receive deletes from private chats only\n\n` +
+    `\n\n*ANTI-DELETE USAGE*\n` +
+    `• ${p}antidelete on\n` +
+    `• ${p}antidelete off\n\n` +
+    `*Scope:*\n` +
+    `• ${p}antidelete all\n` +
+    `• ${p}antidelete groups\n` +
+    `• ${p}antidelete private\n\n` +
     `*Destination:*\n` +
-    `• ${p}antidelete dm — send restored messages to owner DM\n` +
-    `• ${p}antidelete current — send restored messages to this current chat\n` +
-    `• ${p}antidelete <chat-jid/number> — send to a specific destination\n` +
-    `• ${p}antidelete status — show current settings\n` +
-    `• ${p}antidelete off — disable anti-delete`
+    `• ${p}antidelete dm\n` +
+    `• ${p}antidelete current\n` +
+    `• ${p}antidelete <chat-jid/number>\n\n` +
+    `• ${p}antidelete status`
   );
 }
 
@@ -200,8 +202,8 @@ export default {
         {
           text:
             `✅ Anti-delete enabled.\n` +
-            `📨 Destination: *Owner DM*\n` +
-            `🌍 Scope: *${scopeLabel(next.scope)}*` +
+            `Destination: *Owner DM*\n` +
+            `Scope: *${scopeLabel(next.scope)}*` +
             helpText(prefix),
         },
         { quoted: m }
@@ -238,9 +240,8 @@ export default {
         from,
         {
           text:
-            `✅ Anti-delete scope updated.\n` +
-            `🌍 Scope: *${scopeLabel(next.scope)}*\n` +
-            `📨 Destination: *${destinationLabel(next, sock)}*` +
+            `✅ Scope: *${scopeLabel(next.scope)}*\n` +
+            `Destination: *${destinationLabel(next, sock)}*` +
             helpText(prefix),
         },
         { quoted: m }
@@ -262,9 +263,8 @@ export default {
         from,
         {
           text:
-            `✅ Anti-delete destination updated.\n` +
-            `📨 Destination: *Owner DM*\n` +
-            `🌍 Scope: *${scopeLabel(next.scope)}*` +
+            `✅ Destination: *Owner DM*\n` +
+            `Scope: *${scopeLabel(next.scope)}*` +
             helpText(prefix),
         },
         { quoted: m }
@@ -285,10 +285,8 @@ export default {
         from,
         {
           text:
-            `✅ Anti-delete destination updated.\n` +
-            `📨 Destination: *Current chat*\n` +
-            `🆔 ${from}\n` +
-            `🌍 Scope: *${scopeLabel(next.scope)}*` +
+            `✅ Destination: *Current chat*\n` +
+            `Scope: *${scopeLabel(next.scope)}*` +
             helpText(prefix),
         },
         { quoted: m }
@@ -310,9 +308,8 @@ export default {
         from,
         {
           text:
-            `✅ Anti-delete destination updated.\n` +
-            `📨 Destination: *${jid}*\n` +
-            `🌍 Scope: *${scopeLabel(next.scope)}*` +
+            `✅ Destination: *${jid}*\n` +
+            `Scope: *${scopeLabel(next.scope)}*` +
             helpText(prefix),
         },
         { quoted: m }
