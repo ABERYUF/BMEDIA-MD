@@ -385,6 +385,24 @@ export function getCachedAntiDeleteMessage(key) {
 
 // ---------------- DESTINATION / SCOPE ----------------
 
+function isPrivateChatJid(jid) {
+
+  const s = String(jid || "").trim().toLowerCase();
+
+  if (!s) return false;
+
+  if (isGroupJid(s)) return false;
+
+  // Baileys may identify a normal 1-to-1 chat by phone JID or LID.
+  // Both are private chats for anti-delete scope purposes.
+  if (/@s\.whatsapp\.net$/i.test(s)) return true;
+
+  if (/@lid$/i.test(s)) return true;
+
+  return false;
+
+}
+
 function sourceMatchesScope(cfg, originalKey) {
 
   const sourceJid = originalKey?.remoteJid || "";
@@ -395,7 +413,7 @@ function sourceMatchesScope(cfg, originalKey) {
 
   if (scope === "groups") return sourceIsGroup;
 
-  if (scope === "private") return !sourceIsGroup && /@s\.whatsapp\.net$/i.test(sourceJid);
+  if (scope === "private") return isPrivateChatJid(sourceJid);
 
   return true;
 
