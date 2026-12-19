@@ -387,146 +387,97 @@ function pickRandom(list) {
 }
 
 async function markStatusViewed(sock, m, targets) {
-
   const id = String(m?.key?.id || "");
-
   if (!id) return false;
 
-  // 1) original raw key
-
+  // Baileys 7.2.x: use the exact incoming message key first.
   try {
-
     await sock.readMessages([m.key]);
+    return true;
+  } catch (e) {
+    console.log("[statusview] readMessages failed:", e?.message || e);
+  }
 
-  } catch {}
+  // Fallback for status messages whose participant is exposed only through
+  // participantAlt / LID mapping.
+  const participants = [
+    m?.key?.participant,
+    m?.key?.participantAlt,
+    targets?.lid,
+    targets?.phone,
+  ].map((x) => String(x || "").trim()).filter(Boolean);
 
-  // 2) explicit keys for each participant target
-
-  for (const participant of targets.all) {
-
+  for (const participant of [...new Set(participants)]) {
     try {
-
-      const key = makeStatusKey(m, participant);
-
+      const key = {
+        remoteJid: "status@broadcast",
+        id,
+        fromMe: false,
+        participant,
+      };
       await sock.readMessages([key]);
-
-    } catch {}
-
-  }
-
-  // 3) send explicit read receipt for every available participant target
-
-  for (const participant of targets.all) {
-
-    try {
-
-      if (typeof sock.sendReceipt === "function") {
-
-        await sock.sendReceipt("status@broadcast", participant, [id], "read");
-
-        return true;
-
-      }
-
-    } catch {}
-
-  }
-
-  // 4) final fallback using raw key participant if present
-
-  try {
-
-    if (typeof sock.sendReceipt === "function") {
-
-      await sock.sendReceipt(
-
-        "status@broadcast",
-
-        m?.key?.participant || targets.phone || targets.lid,
-
-        [id],
-
-        "read"
-
-      );
-
       return true;
+    } catch {}
+  }
 
-    }
+  // Last resort: explicit status receipt.
+  for (const participant of [...new Set(participants)]) {
+    try {
+      if (typeof sock.sendReceipt === "function") {
+        await sock.sendReceipt("status@broadcast", participant, [id], "read");
+        return true;
+      }
+    } catch {}
+  }
 
-  } catch {}
-
-  // even if receipt isn't confirmed, at least readMessages was attempted
-
-  return true;
-
+  return false;
 }
 
 // REPLACE ONLY THIS FUNCTION
 // Fixes status reaction while keeping your current view logic working
 
 async function sendStatusReaction(sock, m, targets, emoji) {
-  if (!emoji) return false;
+  if (!emoji || !m?.key?.id) return false;
 
-  const rawParticipant = String(m?.key?.participant || "").trim();
+  // Baileys 7.2.3+ routes status reactions from the status key itself.
+  // statusJidList is no longer required for reactions.
+  const participants = [
+    m?.key?.participant,
+    m?.key?.participantAlt,
+    targets?.lid,
+    targets?.phone,
+  ].map((x) => String(x || "").trim()).filter(Boolean);
 
-  const authors = [
-    rawParticipant,
-    targets.lid,
-    targets.phone,
-  ].filter(Boolean);
+  const unique = [...new Set(participants)];
 
-  const uniqueAuthors = [...new Set(authors)];
-
-  const jidLists = [
-    [...new Set([targets.phone].filter(Boolean))],
-    [...new Set([targets.lid].filter(Boolean))],
-    [...new Set([rawParticipant].filter(Boolean))],
-    [...new Set([targets.phone, targets.lid].filter(Boolean))],
-    [...new Set([rawParticipant, targets.phone, targets.lid].filter(Boolean))],
-  ].filter(list => list.length);
-
-  for (const author of uniqueAuthors) {
-    const key = {
-      ...m.key,
-      remoteJid: "status@broadcast",
-      participant: author,
-      fromMe: false,
-    };
-
-    for (const statusJidList of jidLists) {
-      try {
-        await sock.sendMessage(
-          "status@broadcast",
-          {
-            react: {
-              text: emoji,
-              key,
-            },
-          },
-          {
-            statusJidList,
-          }
-        );
-        return true;
-      } catch {}
-
-      try {
-        await sock.relayMessage(
-          "status@broadcast",
-          {
-            reactionMessage: {
-              key,
-              text: emoji,
-            },
-          },
-          {
-            statusJidList,
-          }
-        );
-        return true;
-      } catch {}
+  // First try the exact incoming key (official 7.2.3+ pattern).
+  try {
+    if (m?.key?.participant) {
+      await sock.sendMessage("status@broadcast", {
+        react: { text: emoji, key: m.key },
+      });
+      return true;
     }
+  } catch (e) {
+    console.log("[statusview] direct reaction failed:", e?.message || e);
+  }
+
+  // Fallback when WhatsApp supplied an alternate participant JID.
+  for (const participant of unique) {
+    try {
+      await sock.sendMessage("status@broadcast", {
+        react: {
+          text: emoji,
+          key: {
+            remoteJid: "status@broadcast",
+            id: m.key.id,
+            fromMe: false,
+            participant,
+          },
+        },
+      });
+      return true;
+    } catch {}
   }
 
   return false;
